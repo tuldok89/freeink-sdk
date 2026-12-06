@@ -8,6 +8,7 @@
 
 #include <driver/gpio.h>
 
+#include <array>
 #include <cstring>
 
 #include "esp_heap_caps.h"
@@ -46,14 +47,31 @@ constexpr unsigned long READY_TIMEOUT_MS = 3000;
 // One pixel's 4bpp value from CrossPoint's anti-aliasing planes (base B/W + LSB +
 // MSB), matching the LilyGo ED047TC1 mapping: a set base bit is white; otherwise
 // MSB/LSB pick light/dark; clear is black. IT8951 4bpp: 0x0=black .. 0xF=white.
-inline uint8_t gray4(uint8_t base, uint8_t lsb, uint8_t msb, uint8_t mask) {
-  if (base & mask) return 0xF;  // white
-  const bool l = lsb & mask, m = msb & mask;
-  if (m && l) return 0x5;  // dark
-  if (m) return 0xA;       // light
-  if (l) return 0x5;       // dark
-  return 0x0;              // black
+constexpr uint8_t gray4Pixel(const bool base, const bool lsb, const bool msb) {
+  return base ? 0xFu : (lsb ? 0x5u : (msb ? 0xAu : 0x0u));
 }
+
+// Lookup tables mapping two adjacent pixels (high bit first) directly to one
+// packed 4bpp byte.
+constexpr std::array<uint8_t, 64> makeGrayPairLut() {
+  std::array<uint8_t, 64> lut{};
+  for (uint8_t idx = 0; idx < 64; ++idx) {
+    const bool bHi = (idx & 0x20u) != 0;
+    const bool bLo = (idx & 0x10u) != 0;
+    const bool lHi = (idx & 0x08u) != 0;
+    const bool lLo = (idx & 0x04u) != 0;
+    const bool mHi = (idx & 0x02u) != 0;
+    const bool mLo = (idx & 0x01u) != 0;
+    lut[idx] = static_cast<uint8_t>((gray4Pixel(bHi, lHi, mHi) << 4) | gray4Pixel(bLo, lLo, mLo));
+  }
+  return lut;
+}
+
+constexpr std::array<uint8_t, 64> kGrayPairLut = makeGrayPairLut();
+constexpr std::array<uint8_t, 4> kBwPairLut = {0x00u, 0x0Fu, 0xF0u, 0xFFu};
+
+// Shared row staging buffer sized to the widest supported row (960 px, M5Paper).
+uint8_t sRowBuf[960 / 2];
 }  // namespace
 
 const It8951Config& it8951DefaultConfig() {
@@ -222,10 +240,9 @@ void It8951Driver::loadImageFull(const uint8_t* fb) {
   writeData(_fbW);  // w (image space)
   writeData(_fbH);  // h
 
-  static uint8_t rowBuf[960 / 2];  // sized to the widest supported row (960 px, M5Paper)
   // Guard: clamp to the buffer so a wider injected geometry truncates the row
   // instead of overrunning the static buffer (each src byte -> 4 output bytes).
-  const uint16_t maxXb = _fbWb <= sizeof(rowBuf) / 4 ? _fbWb : static_cast<uint16_t>(sizeof(rowBuf) / 4);
+  const uint16_t maxXb = _fbWb <= sizeof(sRowBuf) / 4 ? _fbWb : static_cast<uint16_t>(sizeof(sRowBuf) / 4);
   const uint16_t rowOutBytes = static_cast<uint16_t>(maxXb * 4);  // 4bpp -> 2 px per byte
 
   waitReady();
@@ -237,12 +254,19 @@ void It8951Driver::loadImageFull(const uint8_t* fb) {
     uint16_t o = 0;
     for (uint16_t xb = 0; xb < maxXb; xb++) {
       const uint8_t b = src[xb];
-      rowBuf[o++] = static_cast<uint8_t>(((b & 0x80) ? 0xF0 : 0x00) | ((b & 0x40) ? 0x0F : 0x00));
-      rowBuf[o++] = static_cast<uint8_t>(((b & 0x20) ? 0xF0 : 0x00) | ((b & 0x10) ? 0x0F : 0x00));
-      rowBuf[o++] = static_cast<uint8_t>(((b & 0x08) ? 0xF0 : 0x00) | ((b & 0x04) ? 0x0F : 0x00));
-      rowBuf[o++] = static_cast<uint8_t>(((b & 0x02) ? 0xF0 : 0x00) | ((b & 0x01) ? 0x0F : 0x00));
+      if (b == 0xFFu || b == 0x00u) {
+        sRowBuf[o++] = b;
+        sRowBuf[o++] = b;
+        sRowBuf[o++] = b;
+        sRowBuf[o++] = b;
+      } else {
+        sRowBuf[o++] = kBwPairLut[(b >> 6) & 0x03u];
+        sRowBuf[o++] = kBwPairLut[(b >> 4) & 0x03u];
+        sRowBuf[o++] = kBwPairLut[(b >> 2) & 0x03u];
+        sRowBuf[o++] = kBwPairLut[b & 0x03u];
+      }
     }
-    _spi.writeBytes(rowBuf, rowOutBytes);
+    _spi.writeBytes(sRowBuf, rowOutBytes);
   }
   digitalWrite(_cs, HIGH);
   _spi.endTransaction();
@@ -268,10 +292,9 @@ void It8951Driver::loadImageGray(const uint8_t* base) {
   writeData(_fbH);  // h
 
   const bool haveGray = _gLsb && _gMsb;
-  static uint8_t rowBuf[960 / 2];  // sized to the widest supported row (960 px, M5Paper)
   // Guard: clamp to the buffer so a wider injected geometry truncates the row
   // instead of overrunning the static buffer (each src byte -> 4 output bytes).
-  const uint16_t maxXb = _fbWb <= sizeof(rowBuf) / 4 ? _fbWb : static_cast<uint16_t>(sizeof(rowBuf) / 4);
+  const uint16_t maxXb = _fbWb <= sizeof(sRowBuf) / 4 ? _fbWb : static_cast<uint16_t>(sizeof(sRowBuf) / 4);
   const uint16_t rowOutBytes = static_cast<uint16_t>(maxXb * 4);
 
   waitReady();
@@ -286,14 +309,35 @@ void It8951Driver::loadImageGray(const uint8_t* base) {
     uint16_t o = 0;
     for (uint16_t xb = 0; xb < maxXb; xb++) {
       const uint8_t bb = brow[xb];
-      const uint8_t lb = haveGray ? lrow[xb] : 0;
-      const uint8_t mb = haveGray ? mrow[xb] : 0;
-      rowBuf[o++] = static_cast<uint8_t>((gray4(bb, lb, mb, 0x80) << 4) | gray4(bb, lb, mb, 0x40));
-      rowBuf[o++] = static_cast<uint8_t>((gray4(bb, lb, mb, 0x20) << 4) | gray4(bb, lb, mb, 0x10));
-      rowBuf[o++] = static_cast<uint8_t>((gray4(bb, lb, mb, 0x08) << 4) | gray4(bb, lb, mb, 0x04));
-      rowBuf[o++] = static_cast<uint8_t>((gray4(bb, lb, mb, 0x02) << 4) | gray4(bb, lb, mb, 0x01));
+      if (bb == 0xFFu) {
+        sRowBuf[o++] = 0xFFu;
+        sRowBuf[o++] = 0xFFu;
+        sRowBuf[o++] = 0xFFu;
+        sRowBuf[o++] = 0xFFu;
+        continue;
+      }
+      if (!haveGray) {
+        sRowBuf[o++] = kBwPairLut[(bb >> 6) & 0x03u];
+        sRowBuf[o++] = kBwPairLut[(bb >> 4) & 0x03u];
+        sRowBuf[o++] = kBwPairLut[(bb >> 2) & 0x03u];
+        sRowBuf[o++] = kBwPairLut[bb & 0x03u];
+        continue;
+      }
+      const uint8_t lb = lrow[xb];
+      const uint8_t mb = mrow[xb];
+      if ((bb | lb | mb) == 0u) {
+        sRowBuf[o++] = 0x00u;
+        sRowBuf[o++] = 0x00u;
+        sRowBuf[o++] = 0x00u;
+        sRowBuf[o++] = 0x00u;
+        continue;
+      }
+      sRowBuf[o++] = kGrayPairLut[((bb >> 2) & 0x30u) | ((lb >> 4) & 0x0Cu) | ((mb >> 6) & 0x03u)];
+      sRowBuf[o++] = kGrayPairLut[(bb & 0x30u) | ((lb >> 2) & 0x0Cu) | ((mb >> 4) & 0x03u)];
+      sRowBuf[o++] = kGrayPairLut[((bb << 2) & 0x30u) | (lb & 0x0Cu) | ((mb >> 2) & 0x03u)];
+      sRowBuf[o++] = kGrayPairLut[((bb << 4) & 0x30u) | ((lb << 2) & 0x0Cu) | (mb & 0x03u)];
     }
-    _spi.writeBytes(rowBuf, rowOutBytes);
+    _spi.writeBytes(sRowBuf, rowOutBytes);
   }
   digitalWrite(_cs, HIGH);
   _spi.endTransaction();
