@@ -277,6 +277,10 @@ void It8951Driver::loadImageFull(const uint8_t* fb) {
 // Same rotation/streaming path as loadImageFull, but each pixel's nibble is the
 // 4-level gray reconstructed from the B/W base + the buffered LSB/MSB planes.
 void It8951Driver::loadImageGray(const uint8_t* base) {
+  if (!_gLsb || !_gMsb) {
+    loadImageFull(base);
+    return;
+  }
   if (!_running) {
     systemRun();
     _running = true;
@@ -291,7 +295,6 @@ void It8951Driver::loadImageGray(const uint8_t* base) {
   writeData(_fbW);  // w (image space)
   writeData(_fbH);  // h
 
-  const bool haveGray = _gLsb && _gMsb;
   // Guard: clamp to the buffer so a wider injected geometry truncates the row
   // instead of overrunning the static buffer (each src byte -> 4 output bytes).
   const uint16_t maxXb = _fbWb <= sizeof(sRowBuf) / 4 ? _fbWb : static_cast<uint16_t>(sizeof(sRowBuf) / 4);
@@ -304,8 +307,8 @@ void It8951Driver::loadImageGray(const uint8_t* base) {
   for (uint16_t y = 0; y < _fbH; y++) {
     const uint32_t rowOff = static_cast<uint32_t>(y) * _fbWb;
     const uint8_t* brow = base + rowOff;
-    const uint8_t* lrow = haveGray ? _gLsb + rowOff : nullptr;
-    const uint8_t* mrow = haveGray ? _gMsb + rowOff : nullptr;
+    const uint8_t* lrow = _gLsb + rowOff;
+    const uint8_t* mrow = _gMsb + rowOff;
     uint16_t o = 0;
     for (uint16_t xb = 0; xb < maxXb; xb++) {
       const uint8_t bb = brow[xb];
@@ -314,13 +317,6 @@ void It8951Driver::loadImageGray(const uint8_t* base) {
         sRowBuf[o++] = 0xFFu;
         sRowBuf[o++] = 0xFFu;
         sRowBuf[o++] = 0xFFu;
-        continue;
-      }
-      if (!haveGray) {
-        sRowBuf[o++] = kBwPairLut[(bb >> 6) & 0x03u];
-        sRowBuf[o++] = kBwPairLut[(bb >> 4) & 0x03u];
-        sRowBuf[o++] = kBwPairLut[(bb >> 2) & 0x03u];
-        sRowBuf[o++] = kBwPairLut[bb & 0x03u];
         continue;
       }
       const uint8_t lb = lrow[xb];

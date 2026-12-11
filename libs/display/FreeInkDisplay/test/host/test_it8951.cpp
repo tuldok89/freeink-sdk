@@ -1,5 +1,6 @@
 #include "driver/It8951Driver.h"
 
+#include <BoardConfig.h>
 #include <cassert>
 #include <cstdint>
 #include <esp_heap_caps.h>
@@ -78,7 +79,7 @@ void assertGrayExpanded(const uint8_t* bw, const uint8_t* lsb, const uint8_t* ms
 }  // namespace
 
 int main() {
-  const freeink::It8951Config config{13, 10000000, freeink::IT8951_ROTATE_AUTO, 0, 2, 1, 6, 8, 0x001236E0};
+  const freeink::It8951Config& config = freeink::it8951DefaultConfig();
   freeink::It8951Driver driver(config);
   freeink::EpdBus bus;
   driver.begin(bus);
@@ -156,6 +157,32 @@ int main() {
     driverWithoutGray.copyGrayscaleMsb(bus, bwFallback);
     driverWithoutGray.displayGray(bus, bwFallback, false, nullptr, false);
     assertBwExpanded(bwFallback, imageBytes());
+  }
+
+  // Verify 960-px row capacity and maxXb clamping on wider geometries.
+  {
+    const auto savedProfile = BoardConfig::ACTIVE;
+    for (const uint16_t width : {uint16_t{960}, uint16_t{1024}}) {
+      BoardConfig::ACTIVE.displayWidth = width;
+      BoardConfig::ACTIVE.displayHeight = 2;
+      freeink::It8951Driver wideDriver(config);
+      wideDriver.begin(bus);
+      const uint16_t wb = width / 8;
+      std::vector<uint8_t> bwWide(static_cast<size_t>(wb) * 2, 0xA5u);
+      std::vector<uint8_t> lsbWide(static_cast<size_t>(wb) * 2, 0x3Cu);
+      std::vector<uint8_t> msbWide(static_cast<size_t>(wb) * 2, 0x5Au);
+
+      SPI.clear();
+      wideDriver.display(bus, bwWide.data(), nullptr, freeink::RefreshMode::Fast, false);
+      assert(imageBytes().size() == 2u * 480u);  // 2 rows clamped to sRowBuf (480 B/row)
+
+      SPI.clear();
+      wideDriver.copyGrayscaleLsb(bus, lsbWide.data());
+      wideDriver.copyGrayscaleMsb(bus, msbWide.data());
+      wideDriver.displayGray(bus, bwWide.data(), false, nullptr, false);
+      assert(imageBytes().size() == 2u * 480u);
+    }
+    BoardConfig::ACTIVE = savedProfile;
   }
 
   return 0;
